@@ -17,6 +17,8 @@ Home Assistant ──UDP (127.0.0.1)──▶ this app ──TCP 23──▶ hea
 
 ## Features
 
+- **Automatic setup:** the app finds the heat pump on your network and adds the NIBE Heat
+  Pump integration with the right settings.
 - **Monitoring:** every value the integration supports, such as temperatures, degree minutes,
   compressor frequency, energy meters and operating hours.
 - **Control:** a limited list of comfort settings, such as room temperature, heating curve and
@@ -57,12 +59,16 @@ pump.
 4. Insert the stick into the heat pump's USB port and leave it there. A key symbol appears in
    the menu.
 
-### 2. Fixed IP address for the heat pump
+### 2. Network address for the heat pump
 
-In the heat pump's network settings (menu *internet → tcp/ip settings*), set a fixed IP
-address, subnet mask and gateway, for example `10.77.0.100`, `255.255.255.0` and
-`10.77.0.1`. A fixed address keeps the connection working when your router hands out
-different addresses.
+On a network with DHCP the heat pump gets an address by itself, and the app finds it. A fixed
+address is still recommended, so the connection keeps working when your router hands out
+different addresses: reserve the address in your router, or set it in the heat pump's network
+settings (menu *internet → tcp/ip settings*), for example `10.77.0.100`, `255.255.255.0` and
+`10.77.0.1`.
+
+On a separate network without DHCP, such as the VLAN in the next step, a fixed address on the
+heat pump is required.
 
 ### 3. Isolate the heat pump on your network (strongly recommended)
 
@@ -92,17 +98,47 @@ machine that runs Home Assistant, for example. Avoid putting it directly on your
 ## Installation
 
 1. Install the app from **Settings → Apps → App store** and open the **Configuration** tab.
-2. Enter the **IP address of the heat pump**. The other settings can usually stay as they are.
-3. Start the app and open the **Log** tab. Within a few seconds you should see a line
-   ending in `RV = 9240, 35, 36`. This is the software version reported by your heat pump, and
-   your numbers may differ. It means the service console is responding.
-4. Once everything works, turn on **Start on boot** and **Watchdog**.
+2. Choose how the app finds the heat pump:
+   - **Same network as Home Assistant:** leave **Heat pump IP address** empty.
+   - **Separate network (VLAN):** enter the IP address of the heat pump, or enter that network
+     under **Networks to search**, for example `10.77.0.0/24`.
+
+   The other settings can usually stay as they are.
+3. Start the app and open the **Log** tab. When the app has to search, this takes less than a
+   minute on your own network and a few minutes on a separate network. Then you should see a
+   line ending in `RV = 9240, 35, 36`. This is the software version reported by your heat
+   pump, and your numbers may differ. It means the service console is responding.
+4. The app then adds the NIBE Heat Pump integration and shows a notification (see
+   [Adding the NIBE Heat Pump integration](#adding-the-nibe-heat-pump-integration)).
+5. Once everything works, turn on **Start on boot** and **Watchdog**.
+
+### Finding the heat pump automatically
+
+When **Heat pump IP address** is empty, the app searches the network Home Assistant is
+connected to, or the networks under **Networks to search**. The search is careful:
+
+- It only makes TCP connections to port 23.
+- A NIBE service console stays silent after a connection is made. Devices that send anything
+  first, such as a login prompt, are closed right away and never receive a command.
+- Silent devices receive one command, `RV` (read the software version), and only a reply in
+  the NIBE format counts. On Home Assistant's own network, `RV` is only sent to devices whose
+  network module is known from NIBE heat pumps. Other silent devices are listed in the log,
+  so you can enter the right address yourself.
+- A separate network is searched slowly (two addresses at a time), so a firewall with
+  intrusion prevention does not mistake it for a port scan. A /24 network takes about three
+  minutes. Networks larger than /22 are refused.
+
+The address that was found is remembered in `/data/discovered.json`. At the next start the
+app checks that address first and only searches again if the heat pump no longer answers
+there. If nothing is found, the app shows a notification with the likely cause and searches
+again every 15 minutes (every hour for separate networks).
 
 ### Configuration options
 
 | Option | Default | Description |
 |---|---|---|
-| Heat pump IP address | – | Required. The fixed address from step 2. |
+| Heat pump IP address | empty | Empty: the app searches for the heat pump. Otherwise the address from step 2. |
+| Networks to search | empty | Only used when the IP address is empty. For a heat pump on a separate network, for example `10.77.0.0/24`. Empty: the network Home Assistant is connected to. |
 | Service console port | 23 | Only change this if you use port forwarding. |
 | Model | F1255 | F1155 and F1255 share the same register map. |
 | Gateway read / write port | 10001 / 10002 | You enter these in the integration (see below). |
@@ -112,9 +148,17 @@ machine that runs Home Assistant, for example. Avoid putting it directly on your
 | Telegram interval | 30 s | How often the telegram registers are pushed. |
 | Minimum time between changes | 5 s | Faster changes are refused. |
 | Maximum changes per hour | 30 | Protects against automations that keep writing. |
+| Add the integration automatically | on | Adds the NIBE Heat Pump integration once, when the heat pump responds and the integration is not set up yet. |
 | Debug logging | off | Logs every console command with its response and duration. Only turn this on while troubleshooting, because the log grows quickly. |
 
 ## Adding the NIBE Heat Pump integration
+
+The app adds the integration by itself as soon as the heat pump responds, unless it is
+already set up. You get a notification when it is done. This happens only once: if you remove
+the integration later, the app does not add it again. Turn off **Add the integration
+automatically** if you prefer to do it yourself.
+
+To add it by hand, or if the automatic setup fails (the notification says why):
 
 1. Go to **Settings → Devices & services → Add integration** and select **NIBE Heat Pump**.
 2. Choose **NibeGW** and enter:
@@ -173,10 +217,13 @@ in that list together with the result of the check.
 
 | Symptom | Likely cause | Solution |
 |---|---|---|
-| Log shows `settings: Enter the IP address of the heat pump ...` | No IP address entered | Enter the IP address and start the app again. |
+| Log shows `No NIBE heat pump was found` | Cable, USB key, or the heat pump is on another network | Check the cable and the key symbol in the menu. For a separate network, enter the IP address or the network under **Networks to search**. |
+| Log shows `Port 23 on ... is open, but the network module is not one known from NIBE heat pumps` | The app did not recognise the network module of your heat pump | Enter the IP address shown in the log under **Heat pump IP address**. |
+| Log shows `Port 23 on ... accepts connections but does not answer` | USB stick with `TELNET.KEY` missing or incorrect | See the row about the USB stick below. |
 | Log shows that the console cannot be reached | Wrong IP address, loose cable, firewall blocking, or heat pump switched off | Check the IP address on the heat pump's display and the firewall policy from Home Assistant to TCP port 23. |
 | Console connects but does not respond, or drops the connection immediately | USB stick with `TELNET.KEY` missing or incorrect | Check for the key symbol in the menu. Recreate the file: it must contain only `dextermorgan`, without a line break (12 bytes). |
 | Integration times out during setup | Wrong ports, or app not running | Use `127.0.0.1`, `10001`, `10002` and `9999`, and check that the app is running. |
+| Integration was not added automatically | Shown in the notification and the log | Add it by hand with the values from the log, or use the link in the notification. |
 | A change snaps back | Register not on the list, value out of range, or changes too fast | The app log has a line starting with `write` that gives the reason. |
 | Entities are unavailable | App stopped, or heat pump unreachable | Check the app log. With Watchdog enabled the app restarts automatically. |
 
@@ -208,8 +255,10 @@ All changes and refusals are also recorded in `/data/nibegw-telnet.jsonl` and
 
 ## Privacy
 
-The app only connects to your heat pump and to Home Assistant on the same machine. It sends
-nothing to the internet and does not use any cloud service or account.
+The app only connects to your heat pump and to Home Assistant on the same machine. While
+searching for the heat pump, it also connects to port 23 of the addresses in the searched
+networks, as described above. It sends nothing to the internet and does not use any cloud
+service or account.
 
 ## Technical details
 
@@ -222,3 +271,5 @@ nothing to the internet and does not use any cloud service or account.
   extra settings.
 - The UDP ports only listen on 127.0.0.1, so other devices on your network cannot use the
   gateway.
+- Access to the Home Assistant API is only used to check whether the NIBE Heat Pump
+  integration exists, to add it through its normal setup, and to show notifications.

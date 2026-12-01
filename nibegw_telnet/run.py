@@ -1,22 +1,36 @@
 """Entry point of the app: reads /data/options.json and starts the gateway (plab/nibegw_telnet.py).
 
-UDP only listens on 127.0.0.1 (Home Assistant runs on the same host); logs and the audit trail
-are written to /data. Starting the app is the deliberate action that enables the gateway.
+Without an IP address the app searches for the heat pump (plab/nibe_discovery.py) and remembers
+it in /data/discovered.json. Once the console responds, it adds the NIBE Heat Pump integration to
+Home Assistant if that is not set up yet. UDP only listens on 127.0.0.1 (Home Assistant runs on
+the same host); logs and the audit trail are written to /data.
 """
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import json
 import os
+import signal
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
-from plab import nibegw, nibegw_telnet
+from plab import nibe_discovery, nibegw, nibegw_telnet
 
 DATA = Path(os.environ.get("NIBEGW_DATA", "/data"))  # only different in the smoke test
 LOG = DATA / "nibegw-telnet.jsonl"
 AUDIT = DATA / "audit.jsonl"
+CACHE = DATA / "discovered.json"
+ADDED = DATA / "integration_added"  # the app added the integration once; never again
+HA_API = os.environ.get("NIBEGW_HA_API", "http://supervisor/core/api")
 MAX_BYTES = 10_000_000
+RETRY_LOCAL = 15 * 60     # seconds between searches when nothing was found (own network)
+RETRY_ROUTED = 60 * 60    # idem when listed networks are searched (slow, may look like a scan)
+ADD_LINK = "/config/integrations/dashboard/add?domain=nibe_heatpump"
 
 
 def say(msg: str) -> None:
@@ -49,16 +63,164 @@ def write_line(rec: dict) -> str:
 def check_options(o: dict) -> list[str]:
     """Configuration errors the user can fix, in plain language."""
     errors = []
-    if not str(o.get("pump_host") or "").strip():
-        errors.append("Enter the IP address of the heat pump on the Configuration tab (pump_host).")
     ports = [o.get("gateway_read_port"), o.get("gateway_write_port"), o.get("ha_listening_port")]
     if len(set(ports)) != 3:
         errors.append("The gateway read port, gateway write port and Home Assistant listening port must be "
                       f"three different numbers; now: {ports}.")
+    _, net_errors = nibe_discovery.parse_networks(o.get("search_networks") or "")
+    errors += [f"Networks to search: {e}." for e in net_errors]
     return errors
 
 
+# ---------- Home Assistant API ----------
+
+def ha(method: str, path: str, body=None, timeout: float = 30):
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        raise RuntimeError("no access to the Home Assistant API")
+    req = urllib.request.Request(HA_API + path, method=method,
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        text = r.read()
+    return json.loads(text) if text else None
+
+
+def notify(message: str) -> None:
+    try:
+        ha("POST", "/services/persistent_notification/create",
+           {"notification_id": "nibegw_telnet", "title": "Heat Pump Gateway for NIBE", "message": message})
+    except Exception as e:  # noqa: BLE001 - a notification is a convenience
+        say(f"could not show a notification in Home Assistant: {e}")
+
+
+def manual_steps(o: dict) -> str:
+    return (f"[Add the NIBE Heat Pump integration]({ADD_LINK}), choose **NibeGW** and enter: remote address "
+            f"`127.0.0.1`, local listening port `{o['ha_listening_port']}`, remote read port "
+            f"`{o['gateway_read_port']}`, remote write port `{o['gateway_write_port']}`.")
+
+
+def setup_integration(o: dict) -> None:
+    """Add the NIBE Heat Pump integration through its normal config flow, unless it already exists."""
+    flow_id = None
+    try:
+        entries = ha("GET", "/config/config_entries/entry?domain=nibe_heatpump") or []
+        if entries:
+            titles = ", ".join(repr(e.get("title")) for e in entries)
+            say(f"NIBE Heat Pump integration already set up ({titles}); nothing to do")
+            return
+        if ADDED.exists():
+            say("the NIBE Heat Pump integration was removed after this app added it; not adding it again. "
+                f"To add it yourself: {manual_steps(o)}")
+            return
+        say("adding the NIBE Heat Pump integration to Home Assistant ...")
+        flow = ha("POST", "/config/config_entries/flow", {"handler": "nibe_heatpump", "show_advanced_options": False})
+        flow_id = flow["flow_id"]
+        if flow.get("type") == "menu":
+            flow = ha("POST", f"/config/config_entries/flow/{flow_id}", {"next_step_id": "nibegw"})
+        if flow.get("type") != "form" or flow.get("step_id") != "nibegw":
+            raise RuntimeError(f"unexpected step {flow.get('type')}/{flow.get('step_id')}")
+        result = ha("POST", f"/config/config_entries/flow/{flow_id}", {
+            "model": o["model"], "ip_address": "127.0.0.1", "listening_port": o["ha_listening_port"],
+            "remote_read_port": o["gateway_read_port"], "remote_write_port": o["gateway_write_port"]}, timeout=120)
+        if result.get("type") == "create_entry":
+            flow_id = None
+            ADDED.write_text(time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+            title = result.get("title") or (result.get("result") or {}).get("title") or "NIBE Heat Pump"
+            say(f"NIBE Heat Pump integration added: {title}")
+            notify(f"The NIBE Heat Pump integration was added ({title}). Most entities are disabled by "
+                   "default: enable the ones you need under Settings → Devices & services → NIBE Heat Pump.")
+            return
+        raise RuntimeError(f"the integration reported {result.get('errors') or result.get('type')}")
+    except (urllib.error.URLError, RuntimeError, KeyError, ValueError, OSError) as e:
+        if flow_id:  # do not leave a half-finished setup behind in Home Assistant
+            try:
+                ha("DELETE", f"/config/config_entries/flow/{flow_id}")
+            except Exception:  # noqa: BLE001
+                pass
+        say(f"could not add the NIBE Heat Pump integration automatically: {e}")
+        notify(f"The NIBE Heat Pump integration could not be added automatically ({e}). {manual_steps(o)}")
+
+
+# ---------- finding the heat pump ----------
+
+def read_cache() -> str | None:
+    try:
+        return json.loads(CACHE.read_text()).get("host")
+    except (OSError, ValueError):
+        return None
+
+
+def find_pump(o: dict) -> tuple[str | None, bool]:
+    """Returns (host, routed search used). Logs every step in plain language."""
+    port = o["pump_port"]
+    cached = read_cache()
+    if cached:
+        r = asyncio.run(nibe_discovery.probe(cached, port))
+        if r and r.state == "nibe":
+            say(f"heat pump found again at {cached} (RV = {r.detail})")
+            return cached, False
+        say(f"the heat pump no longer answers at {cached}; searching again")
+    listed, _ = nibe_discovery.parse_networks(o.get("search_networks") or "")
+    local = nibe_discovery.local_networks()
+    nets = listed or local
+    routed = any(not nibe_discovery.is_local(n, local) for n in nets)
+    if not nets:
+        say("no network to search; enter the IP address of the heat pump on the Configuration tab")
+        return None, routed
+    where = "the listed networks" if listed else "the network Home Assistant is connected to"
+    say(f"searching for the heat pump on {where}: {', '.join(map(str, nets))} (TCP port {port})")
+    slow = sum(n.num_addresses for n in nets if not nibe_discovery.is_local(n, local))
+    if slow > 16:
+        say(f"a separate network is searched slowly, to avoid looking like a port scan; this takes about "
+            f"{max(1, round(slow * 0.75 / 60))} minutes")
+    t0 = time.monotonic()
+    results = []
+    for net in nets:
+        pace = nibe_discovery.LOCAL_PACE if nibe_discovery.is_local(net, local) else nibe_discovery.ROUTED_PACE
+        results += asyncio.run(nibe_discovery.search([net], port, **pace))
+    say(f"search finished in {time.monotonic() - t0:.0f} s")
+    for r in results:
+        if r.state != "nibe":
+            say(f"  {r.host}: {r.detail}")
+    nibes = [r for r in results if r.state == "nibe"]
+    if len(nibes) == 1:
+        host = nibes[0].host
+        say(f"NIBE heat pump found at {host} (RV = {nibes[0].detail})")
+        CACHE.write_text(json.dumps({"host": host, "rv": nibes[0].detail, "t": time.strftime("%Y-%m-%dT%H:%M:%S%z")}))
+        if nibe_discovery.is_local(ipaddress.IPv4Network(host), local):
+            say("note: the heat pump is on the same network as Home Assistant. The service console has no "
+                "password, so every device on this network can change its settings. The documentation "
+                "explains how to put it on a separate network.")
+        return host, routed
+    if len(nibes) > 1:
+        hosts = ", ".join(r.host for r in nibes)
+        say(f"several heat pumps found ({hosts}); enter the IP address of the one to use on the Configuration tab")
+        notify(f"Several NIBE heat pumps were found ({hosts}). Enter the IP address of the one to use on the "
+               "Configuration tab of the app and restart it.")
+        return None, routed
+    no_key = [r.host for r in results if r.state == "no_key"]
+    silent = [r.host for r in results if r.state == "silent"]
+    if no_key:
+        msg = (f"Port {port} on {', '.join(no_key)} accepts connections but does not answer. If that is your "
+               "heat pump, check the USB stick: it needs a file TELNET.KEY that contains only the word "
+               "dextermorgan, and a key symbol should appear in the menu of the heat pump.")
+    elif silent:
+        msg = (f"No NIBE heat pump was recognised on {', '.join(map(str, nets))}. Port {port} is open on "
+               f"{', '.join(silent)}, but the network module is not one known from NIBE heat pumps, so the "
+               "app did not query it. If one of these is your heat pump, enter its IP address on the "
+               "Configuration tab of the app.")
+    else:
+        msg = (f"No NIBE heat pump was found on {', '.join(map(str, nets))}. Check the network cable and the "
+               "USB stick with TELNET.KEY. If the heat pump is on another network, enter its IP address (or "
+               "that network) on the Configuration tab of the app.")
+    say(msg)
+    notify(msg)
+    return None, routed
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # clean stop while searching or waiting
     o = json.loads((DATA / "options.json").read_text())
     commit = Path(__file__).with_name("BUILD_COMMIT")
     say(f"version {commit.read_text().strip() if commit.exists() else '?'}")
@@ -68,7 +230,17 @@ def main() -> None:
             say(f"settings: {e}")
         say("the app stops; correct the configuration and start it again")
         sys.exit(1)
-    o["pump_host"] = str(o["pump_host"]).strip()
+    host = str(o.get("pump_host") or "").strip()
+    if not host:
+        say("no IP address configured; the app searches for the heat pump")
+        while True:
+            host, routed = find_pump(o)
+            if host:
+                break
+            wait = RETRY_ROUTED if routed else RETRY_LOCAL
+            say(f"searching again in {wait // 60} minutes (or restart the app)")
+            time.sleep(wait)
+    o["pump_host"] = host
     say(f"heat pump {o['pump_host']}:{o['pump_port']} ({o['model']})")
     say(f"NIBE Heat Pump integration (NibeGW) settings: remote address 127.0.0.1, remote read port "
         f"{o['gateway_read_port']}, remote write port {o['gateway_write_port']}, local listening port "
@@ -79,11 +251,23 @@ def main() -> None:
     allowed, notes = nibegw.check_write_allowlist(o.get("write_allow", []), o["model"])
     for n in notes:
         say(f"writable registers: {n}")
+
+    console_ready = threading.Event()
+
     def on_event(rec: dict) -> None:
+        if rec.get("event") in ("console", "console_up"):
+            console_ready.set()
         if rec.get("event") == "write":
             say(write_line(rec))
         elif debug and rec.get("event") in ("refused_source", "bad_request", "stop"):
             say(f"debug: {json.dumps(rec, ensure_ascii=False)}")
+
+    if o.get("auto_setup_integration", True):
+        def setup_when_ready() -> None:
+            console_ready.wait()
+            time.sleep(2)  # let the UDP ports settle
+            setup_integration(o)
+        threading.Thread(target=setup_when_ready, daemon=True).start()
 
     trace = (lambda s: say(f"debug: console {s}")) if debug else None
     while True:

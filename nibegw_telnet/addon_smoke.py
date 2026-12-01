@@ -1,7 +1,8 @@
 """Smoke test of the app without a heat pump: simulated service console <-> run.py <-> nibe client (like HA).
 
-Starts run.py as a separate process with its own options.json, the way the Supervisor does.
-Everything runs on 127.0.0.1; nothing is sent to a device.
+Starts run.py as a separate process with its own options.json, the way the Supervisor does. A
+simulated Home Assistant API checks the automatic setup of the integration, including the same
+connectivity check the real config flow does. Everything runs on 127.0.0.1; nothing is sent to a device.
 
   python addon_smoke.py
 """
@@ -14,6 +15,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP = Path(__file__).resolve().parent
@@ -43,7 +47,7 @@ async def scenario() -> None:
         "gateway_read_port": 10001, "gateway_write_port": 10002, "ha_listening_port": 19899,
         "write_allow": [47398, 47011, 47041, 48132, 47007, 48043, 47019],  # 47019 must be refused by the check
         "push_registers": [40004, 40033], "push_interval": 1, "min_write_interval": 1, "max_writes_per_hour": 30,
-        "debug": True,
+        "auto_setup_integration": False, "debug": True,
     }))
     proc = subprocess.Popen([sys.executable, str(APP / "run.py")], env={**os.environ, "NIBEGW_DATA": str(data)},
                             stderr=subprocess.PIPE, text=True)
@@ -98,18 +102,193 @@ async def scenario() -> None:
 def config_check() -> None:
     data = Path(tempfile.mkdtemp())
     (data / "options.json").write_text(json.dumps({
-        "pump_host": " ", "pump_port": 23, "model": "F1255", "gateway_read_port": 10001,
-        "gateway_write_port": 10001, "ha_listening_port": 9999, "write_allow": [], "push_registers": [],
-        "push_interval": 30, "min_write_interval": 5, "max_writes_per_hour": 30}))
+        "pump_host": " ", "search_networks": "10.77.0.0/24, 10.0.0.0/8", "pump_port": 23, "model": "F1255",
+        "gateway_read_port": 10001, "gateway_write_port": 10001, "ha_listening_port": 9999, "write_allow": [],
+        "push_registers": [], "push_interval": 30, "min_write_interval": 5, "max_writes_per_hour": 30}))
     r = subprocess.run([sys.executable, str(APP / "run.py")], env={**os.environ, "NIBEGW_DATA": str(data)},
                        capture_output=True, text=True, timeout=20)
-    check("empty pump_host and duplicate port: exits with code 1", r.returncode == 1, r.returncode)
-    check("message names pump_host and the ports", "pump_host" in r.stderr and "different" in r.stderr, r.stderr[-300:])
+    check("duplicate port and too large network: exits with code 1", r.returncode == 1, r.returncode)
+    check("message names the ports and the network", "different" in r.stderr and "10.0.0.0/8 is too large" in r.stderr,
+          r.stderr[-300:])
+
+
+class FakeHA:
+    """Just enough of the Home Assistant API for the automatic setup. The final step runs the same
+    connectivity check as the real nibe_heatpump config flow against the gateway."""
+
+    def __init__(self, entries=()):
+        self.entries = list(entries)
+        self.calls: list[tuple[str, str]] = []
+        self.submitted: dict | None = None
+        self.check_error: str | None = None
+        self.notifications: list[str] = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, obj, code=200):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def body(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                return json.loads(self.rfile.read(n) or b"null")
+
+            def do_GET(self):
+                fake.calls.append(("GET", self.path))
+                if self.headers.get("Authorization") != "Bearer test-token":
+                    return self.reply({"message": "unauthorized"}, 401)
+                if self.path.startswith("/config/config_entries/entry"):
+                    return self.reply(fake.entries)
+                if self.path == "/config/config_entries/flow":  # like the real API: no GET here
+                    return self.reply({"message": "405: Method Not Allowed"}, 405)
+                self.reply({}, 404)
+
+            def do_DELETE(self):
+                fake.calls.append(("DELETE", self.path))
+                self.reply({})
+
+            def do_POST(self):
+                body = self.body()
+                fake.calls.append(("POST", self.path))
+                if self.path == "/services/persistent_notification/create":
+                    fake.notifications.append(body["message"])
+                    return self.reply([])
+                if self.path == "/config/config_entries/flow" and body.get("handler") == "nibe_heatpump":
+                    return self.reply({"type": "menu", "flow_id": "f1", "step_id": "user",
+                                       "menu_options": ["modbus", "nibegw"]})
+                if self.path == "/config/config_entries/flow/f1" and body == {"next_step_id": "nibegw"}:
+                    return self.reply({"type": "form", "flow_id": "f1", "step_id": "nibegw", "errors": None})
+                if self.path == "/config/config_entries/flow/f1":
+                    fake.submitted = body
+                    fake.check_error = asyncio.run(verify(body))
+                    if fake.check_error:
+                        return self.reply({"type": "form", "flow_id": "f1", "step_id": "nibegw",
+                                           "errors": {"base": fake.check_error}})
+                    fake.entries.append({"title": f"{body['model']} at {body['ip_address']}"})
+                    return self.reply({"type": "create_entry", "title": f"{body['model']} at {body['ip_address']}"})
+                self.reply({"message": "not found"}, 404)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+async def verify(data: dict) -> str | None:
+    """The connectivity check of the real config flow (validate_nibegw_input)."""
+    from nibe.connection import verify_connectivity_read_write_alarm
+    from nibe.connection.nibegw import NibeGW
+    from nibe.heatpump import HeatPump, Model
+
+    hp = HeatPump(Model[data["model"]])
+    await hp.initialize()
+    conn = NibeGW(hp, data["ip_address"], remote_read_port=data["remote_read_port"],
+                  remote_write_port=data["remote_write_port"], listening_ip="127.0.0.1",
+                  listening_port=data["listening_port"])
+    try:
+        await conn.start()
+        await verify_connectivity_read_write_alarm(conn, hp)
+        return None
+    except Exception as e:  # noqa: BLE001
+        return repr(e)
+    finally:
+        await conn.stop()
+
+
+def run_app(options: dict, data: Path, ha: FakeHA, wait_for: str, timeout: float = 30) -> str:
+    """Start run.py, wait until `wait_for` appears in its log, stop it; returns the log."""
+    (data / "options.json").write_text(json.dumps(options))
+    env = {**os.environ, "NIBEGW_DATA": str(data), "NIBEGW_HA_API": ha.url, "SUPERVISOR_TOKEN": "test-token"}
+    proc = subprocess.Popen([sys.executable, str(APP / "run.py")], env=env, stderr=subprocess.PIPE, text=True)
+    lines: list[str] = []
+    threading.Thread(target=lambda: lines.extend(proc.stderr), daemon=True).start()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not any(wait_for in line for line in lines):
+        time.sleep(0.2)
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    time.sleep(0.2)
+    return "".join(lines)
+
+
+def discovery_check() -> None:
+    """Empty IP address: the app finds the simulated console and adds the integration once."""
+    fake = FakeConsole(REGS)
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    port: list[int] = []
+
+    def console() -> None:
+        asyncio.set_event_loop(loop)
+        server = loop.run_until_complete(asyncio.start_server(fake.handle, "127.0.0.1", 0))
+        port.append(server.sockets[0].getsockname()[1])
+        ready.set()
+        loop.run_forever()
+
+    threading.Thread(target=console, daemon=True).start()
+    ready.wait(5)
+    options = {
+        "pump_host": "", "search_networks": "127.0.0.1/32", "pump_port": port[0], "model": "F1255",
+        "gateway_read_port": 10011, "gateway_write_port": 10012, "ha_listening_port": 19898,
+        "write_allow": [47398], "push_registers": [40004], "push_interval": 30, "min_write_interval": 1,
+        "max_writes_per_hour": 30, "auto_setup_integration": True, "debug": False,
+    }
+    data = Path(tempfile.mkdtemp())
+    ha = FakeHA()
+    log = run_app(options, data, ha, "NIBE Heat Pump integration added", timeout=40)
+    check("search finds the simulated heat pump", "NIBE heat pump found at 127.0.0.1 (RV = 9240, 35, 36)" in log,
+          log[-600:])
+    check("found address remembered in /data", json.loads((data / "discovered.json").read_text())["host"] == "127.0.0.1")
+    check("integration added through the config flow", "NIBE Heat Pump integration added: F1255 at 127.0.0.1" in log,
+          (ha.check_error, log[-600:]))
+    check("submitted settings match the app", ha.submitted == {
+        "model": "F1255", "ip_address": "127.0.0.1", "listening_port": 19898,
+        "remote_read_port": 10011, "remote_write_port": 10012}, ha.submitted)
+    check("connectivity check of the config flow passes through the gateway", ha.check_error is None, ha.check_error)
+    check("alarm reset never sent to the console", not fake.writes(45171), fake.writes(45171))
+    check("notification about the added integration", any("was added" in n for n in ha.notifications), ha.notifications)
+
+    # Second start: address from /data, integration already there.
+    calls = len(ha.calls)
+    log = run_app(options, data, ha, "already set up", timeout=30)
+    check("second start: heat pump found again without a search", "heat pump found again at 127.0.0.1" in log
+          and "searching for the heat pump" not in log, log[-600:])
+    check("second start: integration not added twice", "already set up ('F1255 at 127.0.0.1')" in log
+          and not any(m == "POST" and p == "/config/config_entries/flow" for m, p in ha.calls[calls:]), log[-400:])
+
+    # Integration removed by the user: not added again.
+    ha.entries.clear()
+    calls = len(ha.calls)
+    log = run_app(options, data, ha, "not adding it again", timeout=30)
+    check("removed by the user: not added again", "not adding it again" in log
+          and not any(m == "POST" and p == "/config/config_entries/flow" for m, p in ha.calls[calls:]), log[-400:])
+
+    # Nothing to find: clear message and a notification, no crash.
+    loop.call_soon_threadsafe(loop.stop)
+    empty = Path(tempfile.mkdtemp())
+    ha2 = FakeHA()
+    log = run_app({**options, "pump_port": port[0]}, empty, ha2, "searching again in", timeout=30)
+    check("nothing found: clear message, waits and searches again",
+          "No NIBE heat pump was found on 127.0.0.1/32" in log and "searching again in 60 minutes" in log, log[-500:])
+    check("nothing found: notification in Home Assistant", any("No NIBE heat pump" in n for n in ha2.notifications),
+          ha2.notifications)
+    check("search log has no Dutch words", not any(w in log for w in ("gevonden", "zoeken", "warmtepomp")), log[-300:])
 
 
 def main() -> None:
     config_check()
     asyncio.run(asyncio.wait_for(scenario(), 60))
+    discovery_check()
     print("APP", "PASSED" if not failures else f"FAILED ({len(failures)}: {', '.join(failures)})")
     sys.exit(1 if failures else 0)
 

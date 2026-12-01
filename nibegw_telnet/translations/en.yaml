@@ -1,7 +1,10 @@
 configuration:
   pump_host:
     name: Heat pump IP address
-    description: The fixed IP address you configured in the heat pump's network settings, for example 10.77.0.100.
+    description: Leave empty to let the app find the heat pump. Or enter the fixed IP address you configured in the heat pump's network settings, for example 10.77.0.100.
+  search_networks:
+    name: Networks to search
+    description: Only needed when the IP address is empty and the heat pump is on a separate network (VLAN), for example 10.77.0.0/24. Empty = the network Home Assistant is connected to.
   pump_port:
     name: Service console port
     description: Default 23. The console only responds while a USB stick with the file TELNET.KEY (containing only the word dextermorgan) is inserted in the heat pump.
@@ -32,6 +35,9 @@ configuration:
   max_writes_per_hour:
     name: Maximum changes per hour
     description: Protects against automations that keep writing.
+  auto_setup_integration:
+    name: Add the integration automatically
+    description: Adds the NIBE Heat Pump integration with the right settings once the heat pump responds, if it is not set up yet. Only once; if you remove it, it is not added again.
   debug:
     name: Debug logging
     description: Logs every console command with its response and duration. Only turn this on while troubleshooting, because the log grows quickly.

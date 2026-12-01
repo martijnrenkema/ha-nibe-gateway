@@ -1,5 +1,5 @@
 name: Heat Pump Gateway for NIBE
-version: "1.2.0"
+version: "1.3.0"
 slug: nibegw_telnet
 url: https://github.com/martijnrenkema/ha-nibe-gateway
 description: Local connection between Home Assistant and a NIBE F1155/F1255 through the service console, without cloud or RS485
@@ -12,8 +12,11 @@ startup: application
 boot: manual
 # Needed to reach the heat pump on the network. UDP only listens on 127.0.0.1.
 host_network: true
+# Used once to add the NIBE Heat Pump integration and to show notifications.
+homeassistant_api: true
 options:
   pump_host: ""
+  search_networks: ""
   pump_port: 23
   model: F1255
   gateway_read_port: 10001
@@ -50,9 +53,11 @@ options:
   push_interval: 30
   min_write_interval: 5
   max_writes_per_hour: 30
+  auto_setup_integration: true
   debug: false
 schema:
   pump_host: str
+  search_networks: str
   pump_port: port
   model: list(F1255|F1155)
   gateway_read_port: port
@@ -65,4 +70,5 @@ schema:
   push_interval: int(5,3600)
   min_write_interval: int(1,3600)
   max_writes_per_hour: int(1,200)
+  auto_setup_integration: bool
   debug: bool

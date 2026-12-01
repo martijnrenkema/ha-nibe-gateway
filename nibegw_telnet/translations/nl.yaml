@@ -1,7 +1,10 @@
 configuration:
   pump_host:
     name: IP-adres van de warmtepomp
-    description: Het vaste IP-adres dat je in de netwerkinstellingen van de warmtepomp hebt ingesteld, bijvoorbeeld 10.77.0.100.
+    description: Laat leeg, dan zoekt de app de warmtepomp zelf. Of vul het vaste IP-adres in dat je in de netwerkinstellingen van de warmtepomp hebt ingesteld, bijvoorbeeld 10.77.0.100.
+  search_networks:
+    name: Te doorzoeken netwerken
+    description: Alleen nodig als het IP-adres leeg is en de warmtepomp in een apart netwerk (VLAN) zit, bijvoorbeeld 10.77.0.0/24. Leeg = het netwerk waarop Home Assistant zit.
   pump_port:
     name: Poort van de serviceconsole
     description: Standaard 23. De console antwoordt alleen als er een USB-stick met het bestand TELNET.KEY (met alleen het woord dextermorgan) in de warmtepomp zit.
@@ -32,6 +35,9 @@ configuration:
   max_writes_per_hour:
     name: Maximaal aantal wijzigingen per uur
     description: Bescherming tegen automatiseringen die blijven schrijven.
+  auto_setup_integration:
+    name: Integratie automatisch toevoegen
+    description: Voegt de integratie NIBE Heat Pump met de juiste instellingen toe zodra de warmtepomp antwoordt, als die er nog niet is. Eenmalig; verwijder je hem, dan wordt hij niet opnieuw toegevoegd.
   debug:
     name: Debuglogging
     description: Logt elk consolecommando met antwoord en duur. Alleen aanzetten als je een probleem zoekt, want het logboek groeit snel.

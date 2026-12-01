@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.0 – 1 December 2026
+
+- **Automatic discovery:** leave the heat pump's IP address empty and the app finds the heat
+  pump on your network. For a heat pump on a separate network (VLAN), enter that network under
+  the new option **Networks to search**. The address that was found is remembered.
+- **Automatic integration setup:** once the heat pump responds, the app adds the NIBE Heat
+  Pump integration with the right settings, if it is not set up yet. Only once; turn this off
+  with the new option **Add the integration automatically**.
+- Notifications in Home Assistant when the heat pump cannot be found, with the likely cause.
+- The IP address is no longer required.
+
 ## 1.2.0 – 1 December 2026
 
 - Every change and refusal now appears in the add-on log, with the values as Home Assistant
