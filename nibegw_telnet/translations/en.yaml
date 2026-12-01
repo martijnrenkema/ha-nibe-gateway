@@ -1,0 +1,37 @@
+configuration:
+  pump_host:
+    name: Heat pump IP address
+    description: The fixed IP address you configured in the heat pump's network settings, for example 10.77.0.100.
+  pump_port:
+    name: Service console port
+    description: Default 23. The console only responds while a USB stick with the file TELNET.KEY (containing only the word dextermorgan) is inserted in the heat pump.
+  model:
+    name: Model
+    description: F1155 and F1255 share the same register map.
+  gateway_read_port:
+    name: Gateway read port (UDP)
+    description: Enter this number as "Remote read port" in the integration. Only reachable from Home Assistant itself.
+  gateway_write_port:
+    name: Gateway write port (UDP)
+    description: Enter this number as "Remote write port" in the integration.
+  ha_listening_port:
+    name: Home Assistant listening port (UDP)
+    description: Same as "Local listening port" in the integration (default 9999). Responses and telegrams are sent here.
+  write_allow:
+    name: Writable registers
+    description: Home Assistant may only change these registers. Safety settings are always refused, even if you add them here.
+  push_registers:
+    name: Telegram registers
+    description: Values the gateway pushes to Home Assistant without being asked (at most 20; a 32-bit value counts twice).
+  push_interval:
+    name: Telegram interval (seconds)
+    description: How often the telegram registers are pushed.
+  min_write_interval:
+    name: Minimum time between changes (seconds)
+    description: A change that follows sooner is refused.
+  max_writes_per_hour:
+    name: Maximum changes per hour
+    description: Protects against automations that keep writing.
+  debug:
+    name: Debug logging
+    description: Logs every console command with its response and duration. Only turn this on while troubleshooting, because the log grows quickly.

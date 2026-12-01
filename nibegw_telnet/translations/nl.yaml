@@ -1,0 +1,37 @@
+configuration:
+  pump_host:
+    name: IP-adres van de warmtepomp
+    description: Het vaste IP-adres dat je in de netwerkinstellingen van de warmtepomp hebt ingesteld, bijvoorbeeld 10.77.0.100.
+  pump_port:
+    name: Poort van de serviceconsole
+    description: Standaard 23. De console antwoordt alleen als er een USB-stick met het bestand TELNET.KEY (met alleen het woord dextermorgan) in de warmtepomp zit.
+  model:
+    name: Model
+    description: F1155 en F1255 gebruiken dezelfde registerkaart.
+  gateway_read_port:
+    name: Gatewaypoort lezen (UDP)
+    description: Vul dit getal in de integratie in bij "Externe lees poort". Alleen bereikbaar vanaf Home Assistant zelf.
+  gateway_write_port:
+    name: Gatewaypoort schrijven (UDP)
+    description: Vul dit getal in de integratie in bij "Externe schrijf poort".
+  ha_listening_port:
+    name: Luisterpoort van Home Assistant (UDP)
+    description: Gelijk aan "Lokale luister poort" in de integratie (standaard 9999). Hierheen gaan antwoorden en telegrammen.
+  write_allow:
+    name: Schrijfbare registers
+    description: Alleen deze registers mag Home Assistant wijzigen. Veiligheidsinstellingen worden altijd geweigerd, ook als je ze hier toevoegt.
+  push_registers:
+    name: Telegramregisters
+    description: Deze waarden stuurt de gateway uit zichzelf naar Home Assistant (maximaal 20; een 32-bitswaarde telt dubbel).
+  push_interval:
+    name: Telegraminterval (seconden)
+    description: Hoe vaak de telegramregisters worden verstuurd.
+  min_write_interval:
+    name: Minimale tijd tussen wijzigingen (seconden)
+    description: Een wijziging die sneller volgt, wordt geweigerd.
+  max_writes_per_hour:
+    name: Maximaal aantal wijzigingen per uur
+    description: Bescherming tegen automatiseringen die blijven schrijven.
+  debug:
+    name: Debuglogging
+    description: Logt elk consolecommando met antwoord en duur. Alleen aanzetten als je een probleem zoekt, want het logboek groeit snel.
