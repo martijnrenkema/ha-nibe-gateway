@@ -1,3 +1,3 @@
 """Gateway modules for Heat Pump Gateway for NIBE."""
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"

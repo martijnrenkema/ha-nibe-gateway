@@ -31,7 +31,7 @@ configuration:
     description: Hoe vaak de telegramregisters worden verstuurd.
   min_write_interval:
     name: Minimale tijd tussen wijzigingen (seconden)
-    description: Een wijziging die sneller volgt, wordt geweigerd.
+    description: Een wijziging die sneller volgt, wacht de rest van deze tijd (maximaal 3 seconden); zou hij langer moeten wachten, dan wordt hij geweigerd.
   max_writes_per_hour:
     name: Maximaal aantal wijzigingen per uur
     description: Bescherming tegen automatiseringen die blijven schrijven.

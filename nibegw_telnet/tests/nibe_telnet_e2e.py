@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import struct
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -151,14 +152,8 @@ async def scenario(coils) -> None:
     await conn.write_coil(cd)
     check("same value again: nothing sent to the pump", len(fake.writes(47398)) == 1, fake.writes(47398))
     cd.value = 21.0
-    try:
-        await conn.write_coil(cd)
-        check("second write within 1 s refused", False, "accepted")
-    except WriteException:
-        check("second write within 1 s refused", fake.values[47398] == 205)
-    await asyncio.sleep(1.1)
-    await conn.write_coil(cd)
-    check("written after the waiting time", fake.values[47398] == 210)
+    await conn.write_coil(cd)  # may fall within the interval of 1 s: then it waits instead of being refused
+    check("next write is not refused", fake.values[47398] == 210, fake.values[47398])
 
     c = hp.get_coil_by_address(47041)
     cd = await conn.read_coil(c)
@@ -204,7 +199,8 @@ async def scenario(coils) -> None:
     gw.handle("write", write_request(47398, (150).to_bytes(4, "little")), ("192.0.2.9", 9999),
               lambda d, a: sent.append(d))
     await asyncio.sleep(0.2)
-    check("request from unknown IP ignored", not sent and len(fake.log) == before)
+    new_cmds = fake.log[before:]  # the periodic telegram may read in the meantime; 47398 must not be touched
+    check("request from unknown IP ignored", not sent and not any("47398" in c for c in new_cmds), new_cmds)
 
     await conn.stop()
     serve_task.cancel()
@@ -261,6 +257,40 @@ async def holiday_scenario(coils) -> None:
     server.close()
 
 
+async def interval_scenario(coils) -> None:
+    """Thermostat clicked up quickly: writes wait for the interval instead of being refused."""
+    fake = FakeConsole(REGS)
+    server = await asyncio.start_server(fake.handle, "127.0.0.1", 0)
+    console = gwt.Console("127.0.0.1", server.sockets[0].getsockname()[1], timeout=2)
+    gw = gwt.TelnetGateway(console, coils, write_allow=ALLOW, min_write_interval=1.0)
+    serve_task = asyncio.ensure_future(gwt.serve(gw, "127.0.0.1", 19921, 19922))
+    await asyncio.sleep(0.2)
+    stamps = []
+    orig = console.write
+
+    async def stamped(reg, value):
+        stamps.append(time.monotonic())
+        return await orig(reg, value)
+    console.write = stamped
+    t0 = time.monotonic()
+    first = await raw_write(19922, 47398, 210)
+    results = await asyncio.gather(raw_write(19922, 47398, 215), raw_write(19922, 47398, 220))
+    took = time.monotonic() - t0
+    check("quick steps 21 -> 21.5 -> 22: all succeed", [first, *results] == [1, 1, 1], [first, *results])
+    check("quick steps: the last value is set", fake.values[47398] == 220, fake.values[47398])
+    gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    check("quick steps: at least the interval between writes to the pump", all(g >= 0.95 for g in gaps),
+          [round(g, 2) for g in gaps])
+    check("quick steps: each answer within Home Assistant's 5 s", took < 4.5, round(took, 2))
+    gw.min_write_interval = 10.0  # longer than MAX_WRITE_WAIT: refused, as before
+    check("interval longer than the maximum wait: refused", await raw_write(19922, 47398, 225) == 0
+          and fake.values[47398] == 220)
+    serve_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await serve_task
+    server.close()
+
+
 def unit_checks(coils) -> None:
     # Allowlist loader: safety settings and read-only registers are dropped.
     import tempfile
@@ -285,6 +315,7 @@ def main():
     unit_checks(coils)
     asyncio.run(asyncio.wait_for(scenario(coils), 60))
     asyncio.run(asyncio.wait_for(holiday_scenario(coils), 30))
+    asyncio.run(asyncio.wait_for(interval_scenario(coils), 30))
     print("E2E", "PASSED" if not failures else f"FAILED ({len(failures)}: {', '.join(failures)})")
     sys.exit(1 if failures else 0)
 

@@ -19,7 +19,9 @@ Safety:
 - Requests are only accepted from allow_from (for example the Home Assistant IP) and 127.0.0.1.
 - Writes only to registers in write_allow (same check as nibegw: writable in the register map, no
   title that points to a safety setting), within min/max and the enum values of the map, with a
-  rate limit. If the value is already set, nothing is sent to the heat pump. Every WI is followed
+  rate limit: at least min_write_interval between writes to one register (a write that comes sooner
+  waits, at most MAX_WRITE_WAIT, otherwise it is refused) and at most max_writes_per_hour. If the
+  value is already set, nothing is sent to the heat pump. Every WI is followed
   by an RI read-back; only an equal value counts as success (after PUMP_ALIASES).
 - Only the console commands RV, RI and WI; never RM/WM or anything else.
 """
@@ -50,6 +52,10 @@ INT_RE = re.compile(r"-?\d+")
 # so Home Assistant would show the switch as unavailable. Towards Home Assistant the gateway reports
 # the map value, and a write of 1 that reads back 10 counts as success.
 PUMP_ALIASES = {48043: {10: 1}}
+# A write that comes sooner than min_write_interval after the previous one to the same register waits
+# for the rest of the interval, but at most this long: Home Assistant waits 5 s for the response.
+# Clicking a thermostat up in steps sends one write per step.
+MAX_WRITE_WAIT = 3.0
 TELNET_IAC = re.compile(rb"\xff[\xfb-\xfe].|\xff[\xf0-\xfa]", re.S)
 
 
@@ -181,7 +187,7 @@ class TelnetGateway:
     """UDP requests (NibeGW) -> console commands. Testable without sockets through handle()."""
 
     def __init__(self, console: Console, coils: dict, *, allow_from=(), write_allow=(), log=None, audit=None,
-                 min_write_interval: float = 5.0, max_writes_per_hour: int = 30,
+                 min_write_interval: float = 2.0, max_writes_per_hour: int = 30,
                  push_target: tuple[str, int] | None = None, push_regs=(), push_interval: float = 30.0):
         self.console = console
         self.coils = coils
@@ -198,6 +204,7 @@ class TelnetGateway:
         self.stats = console.stats
         self.write_times: collections.deque[float] = collections.deque()
         self.last_write: dict[int, float] = {}
+        self.write_locks: dict[int, asyncio.Lock] = {}
         self.refused_logged: dict[str, float] = {}
         self.console_up: bool | None = None
         self.tasks: set[asyncio.Task] = set()
@@ -300,24 +307,36 @@ class TelnetGateway:
             return False, f"refused: {show(value)} outside min/max ({show(coil.raw_min)}..{show(coil.raw_max)})"
         if coil.mappings and str(value) not in coil.mappings:
             return False, f"refused: {value} is not a valid choice ({', '.join(coil.mappings)})"
-        if current == value:
-            return True, "value already set; nothing sent to the heat pump"
-        now = time.monotonic()
-        while self.write_times and now - self.write_times[0] > 3600:
-            self.write_times.popleft()
-        if len(self.write_times) >= self.max_writes_per_hour:
-            return False, f"refused: limit of {self.max_writes_per_hour} writes per hour reached"
-        if now - self.last_write.get(reg, -1e9) < self.min_write_interval:
-            return False, f"refused: less than {self.min_write_interval:g} s after the previous write to {reg}"
-        self.write_times.append(now)
-        self.last_write[reg] = now
-        rec["sent"] = True
-        rec["reply"] = await self.console.write(reg, value)
-        after = (await self.console.read([reg]))[reg]
-        rec["after"] = after
+        # One write per register at a time, in the order they arrive (the last value wins).
+        lock = self.write_locks.setdefault(reg, asyncio.Lock())
+        queued = lock.locked()
+        async with lock:
+            wait = self.min_write_interval - (time.monotonic() - self.last_write.get(reg, -1e9))
+            if wait > MAX_WRITE_WAIT:
+                return False, f"refused: less than {self.min_write_interval:g} s after the previous write to {reg}"
+            if wait > 0:
+                rec["waited"] = round(wait, 1)
+                await asyncio.sleep(wait)
+            if queued or wait > 0:  # another write may have changed the value in the meantime
+                rec["before"] = (await self.console.read([reg]))[reg]
+                current = to_map(reg, rec["before"])
+            if current == value:
+                return True, "value already set; nothing sent to the heat pump"
+            now = time.monotonic()
+            while self.write_times and now - self.write_times[0] > 3600:
+                self.write_times.popleft()
+            if len(self.write_times) >= self.max_writes_per_hour:
+                return False, f"refused: limit of {self.max_writes_per_hour} writes per hour reached"
+            self.write_times.append(now)
+            self.last_write[reg] = now
+            rec["sent"] = True
+            rec["reply"] = await self.console.write(reg, value)
+            after = (await self.console.read([reg]))[reg]
+            rec["after"] = after
         if to_map(reg, after) != value:
             return False, f"heat pump replied {rec['reply']!r}, read back {show(after)} instead of {show(value)}"
-        return True, "written and read back"
+        waited = f" (waited {rec['waited']:g} s: minimum time between changes)" if rec.get("waited") else ""
+        return True, "written and read back" + waited
 
     # -- periodic telegram (like LOG.SET)
     def data_frame(self, values: dict[int, int], regs=None) -> bytes:
@@ -393,7 +412,7 @@ async def serve(gw: TelnetGateway, udp_bind: str, read_port: int, write_port: in
 
 def run(host: str, port: int = 23, source: str | None = None, udp_bind: str = "0.0.0.0", read_port: int = 9999,
         write_port: int = 10000, allow_from=(), write_allow=(), push_target: str | None = None, push_regs=(),
-        push_interval: float = 30.0, min_write_interval: float = 5.0, max_writes_per_hour: int = 30,
+        push_interval: float = 30.0, min_write_interval: float = 2.0, max_writes_per_hour: int = 30,
         model: str = "F1255", out: str | None = None, audit=None, on_event=None, trace=None) -> None:
     """on_event: function(dict) that also receives every log record; trace: see Console (debug)."""
     from .nibegw import parse_hostport

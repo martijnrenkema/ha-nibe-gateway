@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.2 – 1 December 2026
+
+- **Thermostat steps no longer jump back:** clicking the setpoint up or down step by step sent a
+  change sooner than the minimum time between changes, which was refused, so the setpoint jumped
+  back half a degree. A quicker change now waits for the rest of that time (at most 3 seconds)
+  and is then written.
+- The default minimum time between changes is now 2 seconds (was 5). If you changed this option
+  before, set it to 2 under **Configuration**; with 5, a change within 2 seconds is still refused.
+
 ## 1.3.1 – 1 December 2026
 
 - **Holiday mode works:** an F1255 (firmware 9240R2) stores "on" for holiday mode as 10 instead

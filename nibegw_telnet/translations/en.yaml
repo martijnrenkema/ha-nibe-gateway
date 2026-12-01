@@ -31,7 +31,7 @@ configuration:
     description: How often the telegram registers are pushed.
   min_write_interval:
     name: Minimum time between changes (seconds)
-    description: A change that follows sooner is refused.
+    description: A change that follows sooner waits for the rest of this time (at most 3 seconds); if it would have to wait longer, it is refused.
   max_writes_per_hour:
     name: Maximum changes per hour
     description: Protects against automations that keep writing.

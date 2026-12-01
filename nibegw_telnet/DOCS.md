@@ -146,7 +146,7 @@ again every 15 minutes (every hour for separate networks).
 | Writable registers | see below | Registers Home Assistant is allowed to change. |
 | Telegram registers | 20 registers | Values the gateway pushes without being asked. |
 | Telegram interval | 30 s | How often the telegram registers are pushed. |
-| Minimum time between changes | 5 s | Faster changes are refused. |
+| Minimum time between changes | 2 s | A faster change waits for the rest of this time (at most 3 s, because Home Assistant waits 5 s for an answer); with a longer setting, a change that would have to wait longer is refused. |
 | Maximum changes per hour | 30 | Protects against automations that keep writing. |
 | Add the integration automatically | on | Adds the NIBE Heat Pump integration once, when the heat pump responds and the integration is not set up yet. |
 | Debug logging | off | Logs every console command with its response and duration. Only turn this on while troubleshooting, because the log grows quickly. |
@@ -203,7 +203,7 @@ Every change is checked as follows:
   limits, compressor, brine, auxiliary heating, alarms), even if you add them to the list.
 - **Validated:** the value must be within the register's range, and a choice must be a valid
   option.
-- **Rate limited:** at least 5 seconds between changes and at most 30 changes per hour.
+- **Rate limited:** at least 2 seconds between changes to the same setting (a quicker change waits) and at most 30 changes per hour.
 - **Read back:** after each change the app reads the value back and pushes it to Home
   Assistant immediately. A refused change therefore snaps back to the real value within a
   second.
