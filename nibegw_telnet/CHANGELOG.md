@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1 – 1 December 2026
+
+- **Holiday mode works:** an F1255 (firmware 9240R2) stores "on" for holiday mode as 10 instead
+  of 1. The app now reports this as on, so the switch no longer becomes unavailable and turning
+  holiday mode on is no longer reported as failed.
+
 ## 1.3.0 – 1 December 2026
 
 - **Automatic discovery:** leave the heat pump's IP address empty and the app finds the heat

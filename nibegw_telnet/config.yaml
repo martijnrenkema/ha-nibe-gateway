@@ -1,5 +1,5 @@
 name: Heat Pump Gateway for NIBE
-version: "1.3.0"
+version: "1.3.1"
 slug: nibegw_telnet
 url: https://github.com/martijnrenkema/ha-nibe-gateway
 description: Local connection between Home Assistant and a NIBE F1155/F1255 through the service console, without cloud or RS485

@@ -192,6 +192,11 @@ By default, Home Assistant may change these registers:
 | 48132 | Temporary lux (extra hot water) | select |
 | 48043 | Holiday mode | switch |
 
+Holiday mode (48043) uses the holiday settings from the heat pump's menu 4.7 (room temperature and
+hot water mode during the holiday). Turn it off yourself, or with an automation, when you come
+back; do not count on the dates in that menu to end it. Some firmware stores "on" as 10; the app
+reports that as on.
+
 Every change is checked as follows:
 
 - **Always refused:** read-only registers, unknown registers and safety settings (legionella,

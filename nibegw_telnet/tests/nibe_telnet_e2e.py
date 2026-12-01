@@ -54,7 +54,8 @@ class FakeConsole:
                 elif parts[0] == "RI":
                     reply = " ".join(str(self.values.get(int(r), -32768)) for r in parts[1:11]) + " "
                 elif parts[0] == "WI":
-                    self.values[int(parts[1])] = int(parts[2])
+                    reg, v = int(parts[1]), int(parts[2])
+                    self.values[reg] = 10 if (reg, v) == (48043, 1) else v  # like F1255 9240R2
                     reply = "1"
                 else:
                     reply = "?"
@@ -212,6 +213,54 @@ async def scenario(coils) -> None:
     server.close()
 
 
+async def holiday_scenario(coils) -> None:
+    """48043 Holiday - Activated: the pump stores 10 for "on"; Home Assistant must see ACTIVE."""
+    from nibe.connection.nibegw import NibeGW
+    from nibe.heatpump import HeatPump, Model
+
+    fake = FakeConsole(REGS)
+    server = await asyncio.start_server(fake.handle, "127.0.0.1", 0)
+    console = gwt.Console("127.0.0.1", server.sockets[0].getsockname()[1], timeout=2)
+    gw = gwt.TelnetGateway(console, coils, write_allow=ALLOW, min_write_interval=0.5)
+    serve_task = asyncio.ensure_future(gwt.serve(gw, "127.0.0.1", 19911, 19912))
+    await asyncio.sleep(0.2)
+    hp = HeatPump(Model.F1255)
+    await hp.initialize()
+    pushed = {}
+    hp.subscribe(HeatPump.COIL_UPDATE_EVENT, lambda cd: pushed.__setitem__(cd.coil.address, cd.value))
+    conn = NibeGW(hp, "127.0.0.1", remote_read_port=19911, remote_write_port=19912,
+                  listening_ip="127.0.0.1", listening_port=19909)
+    await conn.start()
+    coil = hp.get_coil_by_address(48043)
+    cd = await conn.read_coil(coil)
+    check("holiday: off reads INACTIVE", cd.value == "INACTIVE", cd.value)
+    cd.value = "ACTIVE"
+    try:
+        await conn.write_coil(cd)
+        ok = True
+    except Exception as e:  # noqa: BLE001
+        ok = repr(e)
+    check("holiday: write ACTIVE succeeds although the pump reads back 10", ok is True and fake.values[48043] == 10,
+          (ok, fake.values[48043]))
+    await asyncio.sleep(0.8)
+    check("holiday: telegram after the write says ACTIVE", pushed.get(48043) == "ACTIVE", pushed.get(48043))
+    check("holiday: read gives ACTIVE (not 10)", (await conn.read_coil(coil)).value == "ACTIVE")
+    check("holiday: ACTIVE again sends nothing", await raw_write(19912, 48043, 1) == 1
+          and fake.writes(48043) == ["WI 48043 1"], fake.writes(48043))
+    await asyncio.sleep(0.6)
+    cd = await conn.read_coil(coil)
+    cd.value = "INACTIVE"
+    await conn.write_coil(cd)
+    check("holiday: write INACTIVE -> 0", fake.values[48043] == 0 and fake.writes(48043)[-1] == "WI 48043 0",
+          fake.writes(48043))
+    check("holiday: raw 10 is never sent to the pump", "WI 48043 10" not in fake.log)
+    await conn.stop()
+    serve_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await serve_task
+    server.close()
+
+
 def unit_checks(coils) -> None:
     # Allowlist loader: safety settings and read-only registers are dropped.
     import tempfile
@@ -225,6 +274,8 @@ def unit_checks(coils) -> None:
         check("project write-allow.txt = the approved six", allowed == set(ALLOW), notes)
     frame = gwt.pump_frame(0x6A, struct.pack("<H", 40004) + gwt.encode_value(92))
     check("0x5C doubled in the frame", b"\x5c\x5c" in frame[5:-1], frame.hex())
+    check("alias: 48043 raw 10 -> 1, other values and registers unchanged",
+          (gwt.to_map(48043, 10), gwt.to_map(48043, 0), gwt.to_map(47340, 10)) == (1, 0, 10))
 
 
 def main():
@@ -233,6 +284,7 @@ def main():
         raise SystemExit("nibe library missing")
     unit_checks(coils)
     asyncio.run(asyncio.wait_for(scenario(coils), 60))
+    asyncio.run(asyncio.wait_for(holiday_scenario(coils), 30))
     print("E2E", "PASSED" if not failures else f"FAILED ({len(failures)}: {', '.join(failures)})")
     sys.exit(1 if failures else 0)
 

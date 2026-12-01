@@ -20,7 +20,7 @@ Safety:
 - Writes only to registers in write_allow (same check as nibegw: writable in the register map, no
   title that points to a safety setting), within min/max and the enum values of the map, with a
   rate limit. If the value is already set, nothing is sent to the heat pump. Every WI is followed
-  by an RI read-back; only an equal value counts as success.
+  by an RI read-back; only an equal value counts as success (after PUMP_ALIASES).
 - Only the console commands RV, RI and WI; never RM/WM or anything else.
 """
 from __future__ import annotations
@@ -45,6 +45,11 @@ WORD_SWAP_REG = 48852
 SIZES = {"u8": (1, False), "s8": (1, True), "u16": (2, False), "s16": (2, True),
          "u32": (4, False), "s32": (4, True)}
 INT_RE = re.compile(r"-?\d+")
+# Raw values this firmware stores differently from the register map, as {register: {pump value: map
+# value}}. F1255 9240R2 accepts "WI 48043 1" (holiday on) and then reads 10; the map only knows 0/1,
+# so Home Assistant would show the switch as unavailable. Towards Home Assistant the gateway reports
+# the map value, and a write of 1 that reads back 10 counts as success.
+PUMP_ALIASES = {48043: {10: 1}}
 TELNET_IAC = re.compile(rb"\xff[\xfb-\xfe].|\xff[\xf0-\xfa]", re.S)
 
 
@@ -54,6 +59,11 @@ def pump_frame(cmd: int, data: bytes, addr: int = MODBUS40) -> bytes:
     """Frame as the pump passes it on through NibeGW: 5C 00 addr cmd len data chk (0x5C doubled)."""
     wire = data.replace(b"\x5c", b"\x5c\x5c")
     return bytes([0x5C, 0x00, addr, cmd, len(wire)]) + wire + bytes([nibe.pump_checksum(addr, cmd, wire)])
+
+
+def to_map(reg: int, raw: int) -> int:
+    """Raw value from the pump -> value as the register map (and Home Assistant) knows it."""
+    return PUMP_ALIASES.get(reg, {}).get(raw, raw)
 
 
 def encode_value(raw: int) -> bytes:
@@ -232,7 +242,7 @@ class TelnetGateway:
             raw = 1  # see the module docstring: this gateway always encodes without word swap
         else:
             try:
-                raw = (await self.console.read([reg]))[reg]
+                raw = to_map(reg, (await self.console.read([reg]))[reg])
                 self.console_state(True)
             except ConsoleError as exc:
                 # No answer: the client gets a timeout, just like with a silent bus.
@@ -278,8 +288,8 @@ class TelnetGateway:
 
         value = decode_value(value_bytes, coil.size)
         rec["value"] = value
-        current = (await self.console.read([reg]))[reg]
-        rec["before"] = current
+        rec["before"] = (await self.console.read([reg]))[reg]
+        current = to_map(reg, rec["before"])
         if reg not in self.write_allow:
             # Home Assistant sometimes sends an unchanged value along (climate in heat_cool: heating and
             # cooling). We answer that with "success" without writing anything; a different value never.
@@ -305,7 +315,7 @@ class TelnetGateway:
         rec["reply"] = await self.console.write(reg, value)
         after = (await self.console.read([reg]))[reg]
         rec["after"] = after
-        if after != value:
+        if to_map(reg, after) != value:
             return False, f"heat pump replied {rec['reply']!r}, read back {show(after)} instead of {show(value)}"
         return True, "written and read back"
 
@@ -313,7 +323,7 @@ class TelnetGateway:
     def data_frame(self, values: dict[int, int], regs=None) -> bytes:
         payload = b""
         for reg in self.push_regs if regs is None else regs:
-            b = encode_value(values[reg])
+            b = encode_value(to_map(reg, values[reg]))
             payload += struct.pack("<H", reg) + b[:2]
             if slots(self.size(reg)) == 2:
                 payload += struct.pack("<H", reg + 1) + b[2:4]
