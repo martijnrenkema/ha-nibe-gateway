@@ -1,5 +1,5 @@
 name: Heat Pump Gateway for NIBE
-version: "1.3.2"
+version: "1.4.0"
 slug: nibegw_telnet
 url: https://github.com/martijnrenkema/ha-nibe-gateway
 description: Local connection between Home Assistant and a NIBE F1155/F1255 through the service console, without cloud or RS485
@@ -14,6 +14,9 @@ boot: manual
 host_network: true
 # Used once to add the NIBE Heat Pump integration and to show notifications.
 homeassistant_api: true
+# Optional: with an MQTT broker (Mosquitto broker app) the app publishes a status sensor.
+services:
+  - mqtt:want
 options:
   pump_host: ""
   search_networks: ""

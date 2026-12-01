@@ -2,8 +2,9 @@
 
 Without an IP address the app searches for the heat pump (plab/nibe_discovery.py) and remembers
 it in /data/discovered.json. Once the console responds, it adds the NIBE Heat Pump integration to
-Home Assistant if that is not set up yet. UDP only listens on 127.0.0.1 (Home Assistant runs on
-the same host); logs and the audit trail are written to /data.
+Home Assistant if that is not set up yet. With an MQTT broker it also publishes a status sensor
+(status_sensor.py). UDP only listens on 127.0.0.1 (Home Assistant runs on the same host); logs and
+the audit trail are written to /data.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ import urllib.request
 from pathlib import Path
 
 from plab import nibe_discovery, nibegw, nibegw_telnet
+import status_sensor as st
 
 DATA = Path(os.environ.get("NIBEGW_DATA", "/data"))  # only different in the smoke test
 LOG = DATA / "nibegw-telnet.jsonl"
@@ -27,6 +29,7 @@ AUDIT = DATA / "audit.jsonl"
 CACHE = DATA / "discovered.json"
 ADDED = DATA / "integration_added"  # the app added the integration once; never again
 HA_API = os.environ.get("NIBEGW_HA_API", "http://supervisor/core/api")
+SUPERVISOR = os.environ.get("NIBEGW_SUPERVISOR", "http://supervisor")
 MAX_BYTES = 10_000_000
 RETRY_LOCAL = 15 * 60     # seconds between searches when nothing was found (own network)
 RETRY_ROUTED = 60 * 60    # idem when listed networks are searched (slow, may look like a scan)
@@ -74,11 +77,11 @@ def check_options(o: dict) -> list[str]:
 
 # ---------- Home Assistant API ----------
 
-def ha(method: str, path: str, body=None, timeout: float = 30):
+def ha(method: str, path: str, body=None, timeout: float = 30, base: str = HA_API):
     token = os.environ.get("SUPERVISOR_TOKEN")
     if not token:
         raise RuntimeError("no access to the Home Assistant API")
-    req = urllib.request.Request(HA_API + path, method=method,
+    req = urllib.request.Request(base + path, method=method,
                                  data=None if body is None else json.dumps(body).encode(),
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -92,6 +95,22 @@ def notify(message: str) -> None:
            {"notification_id": "nibegw_telnet", "title": "Heat Pump Gateway for NIBE", "message": message})
     except Exception as e:  # noqa: BLE001 - a notification is a convenience
         say(f"could not show a notification in Home Assistant: {e}")
+
+
+def mqtt_service() -> dict | None:
+    """Address and login of the MQTT broker from the Supervisor, or None without a broker."""
+    try:
+        return (ha("GET", "/services/mqtt", base=SUPERVISOR, timeout=10) or {}).get("data") or None
+    except (urllib.error.URLError, RuntimeError, ValueError, OSError):
+        return None
+
+
+def app_version() -> str:
+    try:
+        return ha("GET", "/addons/self/info", base=SUPERVISOR, timeout=10)["data"]["version"]
+    except Exception:  # noqa: BLE001
+        commit = Path(__file__).with_name("BUILD_COMMIT")
+        return commit.read_text().strip() if commit.exists() else "?"
 
 
 def manual_steps(o: dict) -> str:
@@ -151,7 +170,7 @@ def read_cache() -> str | None:
         return None
 
 
-def find_pump(o: dict) -> tuple[str | None, bool]:
+def find_pump(o: dict, status: st.StatusSensor) -> tuple[str | None, bool]:
     """Returns (host, routed search used). Logs every step in plain language."""
     port = o["pump_port"]
     cached = read_cache()
@@ -167,9 +186,12 @@ def find_pump(o: dict) -> tuple[str | None, bool]:
     routed = any(not nibe_discovery.is_local(n, local) for n in nets)
     if not nets:
         say("no network to search; enter the IP address of the heat pump on the Configuration tab")
+        status.set(st.NOT_FOUND, "No network to search. Enter the IP address of the heat pump on the "
+                   "Configuration tab of the app.")
         return None, routed
     where = "the listed networks" if listed else "the network Home Assistant is connected to"
     say(f"searching for the heat pump on {where}: {', '.join(map(str, nets))} (TCP port {port})")
+    status.set(st.SEARCHING, f"Searching for the heat pump on {where}: {', '.join(map(str, nets))}.")
     slow = sum(n.num_addresses for n in nets if not nibe_discovery.is_local(n, local))
     if slow > 16:
         say(f"a separate network is searched slowly, to avoid looking like a port scan; this takes about "
@@ -198,6 +220,8 @@ def find_pump(o: dict) -> tuple[str | None, bool]:
         say(f"several heat pumps found ({hosts}); enter the IP address of the one to use on the Configuration tab")
         notify(f"Several NIBE heat pumps were found ({hosts}). Enter the IP address of the one to use on the "
                "Configuration tab of the app and restart it.")
+        status.set(st.NOT_FOUND, f"Several NIBE heat pumps were found ({hosts}). Enter the IP address of the "
+                   "one to use on the Configuration tab of the app.")
         return None, routed
     no_key = [r.host for r in results if r.state == "no_key"]
     silent = [r.host for r in results if r.state == "silent"]
@@ -216,11 +240,21 @@ def find_pump(o: dict) -> tuple[str | None, bool]:
                "that network) on the Configuration tab of the app.")
     say(msg)
     notify(msg)
+    status.set(st.USB_MISSING if no_key else st.NOT_FOUND, msg)
     return None, routed
 
 
 def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # clean stop while searching or waiting
+    status = st.StatusSensor(say, app_version())
+    status.start(mqtt_service())
+    try:
+        gateway(status)
+    finally:
+        status.stop()
+
+
+def gateway(status: st.StatusSensor) -> None:
     o = json.loads((DATA / "options.json").read_text())
     commit = Path(__file__).with_name("BUILD_COMMIT")
     say(f"version {commit.read_text().strip() if commit.exists() else '?'}")
@@ -234,14 +268,16 @@ def main() -> None:
     if not host:
         say("no IP address configured; the app searches for the heat pump")
         while True:
-            host, routed = find_pump(o)
+            host, routed = find_pump(o, status)
             if host:
                 break
             wait = RETRY_ROUTED if routed else RETRY_LOCAL
             say(f"searching again in {wait // 60} minutes (or restart the app)")
             time.sleep(wait)
     o["pump_host"] = host
-    say(f"heat pump {o['pump_host']}:{o['pump_port']} ({o['model']})")
+    pump = f"{o['pump_host']}:{o['pump_port']}"
+    status.set(st.STARTING, f"Connecting to the service console at {pump}.", heat_pump=pump)
+    say(f"heat pump {pump} ({o['model']})")
     say(f"NIBE Heat Pump integration (NibeGW) settings: remote address 127.0.0.1, remote read port "
         f"{o['gateway_read_port']}, remote write port {o['gateway_write_port']}, local listening port "
         f"{o['ha_listening_port']}")
@@ -257,6 +293,12 @@ def main() -> None:
     def on_event(rec: dict) -> None:
         if rec.get("event") in ("console", "console_up"):
             console_ready.set()
+            status.set(st.RUNNING)
+        elif rec.get("event") == "console_down":
+            kind = rec.get("kind") or "error"
+            problem = nibegw_telnet.PROBLEMS.get(kind, kind)
+            status.set(st.KIND_STATES.get(kind, st.CONSOLE_ERROR), f"{problem[0].upper()}{problem[1:]}.",
+                       rec.get("error"))
         if rec.get("event") == "write":
             say(write_line(rec))
         elif debug and rec.get("event") in ("refused_source", "bad_request", "stop"):
@@ -285,6 +327,7 @@ def main() -> None:
             return  # clean stop (SIGTERM when the app is stopped)
         except Exception as e:  # noqa: BLE001 - keep the gateway running, like a service restart
             say(f"stopped by an error: {e!r}; retrying in 30 s")
+            status.set(st.GATEWAY_ERROR, "The gateway stopped by an error and restarts in 30 seconds.", repr(e))
             time.sleep(30)
 
 

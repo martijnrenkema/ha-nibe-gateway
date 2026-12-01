@@ -26,6 +26,8 @@ Home Assistant ──UDP (127.0.0.1)──▶ this app ──TCP 23──▶ hea
 - **Fast updates:** key values are pushed to Home Assistant every 30 seconds.
 - **Safe writes:** every change is validated, rate limited, read back and logged. Safety
   settings can never be changed.
+- **Status sensor:** shows whether the connection works, or what the problem is, such as a
+  missing USB stick or an unreachable heat pump (needs an MQTT broker).
 
 ## Supported heat pumps
 
@@ -179,6 +181,54 @@ To add it by hand, or if the automatic setup fails (the notification says why):
 4. The integration creates hundreds of entities, most of them disabled by default. Enable the
    ones you need under **Devices → your heat pump**.
 
+## Status sensor
+
+With an MQTT broker installed (the **Mosquitto broker** app with the MQTT integration), the app
+adds the device **Heat Pump Gateway for NIBE** with the sensor `sensor.nibe_gateway_status`.
+It shows whether the connection to the heat pump works, or what is wrong:
+
+| State | Meaning |
+|---|---|
+| Running | The service console answers. |
+| Starting | The app has started and is connecting to the service console. |
+| Searching | The app is searching for the heat pump on the network. |
+| Heat pump not found | The search found no NIBE heat pump. |
+| Heat pump unreachable | No connection to the heat pump: network cable unplugged, heat pump without power, or a network problem. The app cannot tell these apart. |
+| USB stick missing | The heat pump accepts the connection but closes it without answering. This is what the service console does without the USB stick with `TELNET.KEY`. |
+| Console not responding | The service console accepts the connection but does not answer in time. |
+| Console error | Unexpected answer from the service console. |
+| Gateway error | The app stopped by an error and restarts in 30 seconds. |
+| Unavailable | The app is not running (stopped or crashed). |
+
+The attribute `problem` explains the state in a sentence, `detail` gives the technical error,
+`heat_pump` the address and `since` the time the state began. The state changes as soon as
+the app notices: within one telegram interval (30 seconds) when telegrams are on.
+
+The heat pump reads the USB stick when it starts. If you remove the stick while it is running,
+the console probably keeps working until the next restart or power cut of the heat pump (not
+tested), so the sensor would only show **USB stick missing** from that moment.
+
+Example automation that sends a message to your phone when the connection is down for 10
+minutes:
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: sensor.nibe_gateway_status
+    not_to: Running
+    for: "00:10:00"
+actions:
+  - action: notify.mobile_app_your_phone
+    data:
+      title: Heat pump
+      message: >-
+        {{ states('sensor.nibe_gateway_status') }}:
+        {{ state_attr('sensor.nibe_gateway_status', 'problem') or 'the app is not running' }}
+```
+
+Without an MQTT broker the app works the same, only without this sensor. The log then says
+`status sensor off: no MQTT broker found`.
+
 ## Control and safety
 
 By default, Home Assistant may change these registers:
@@ -230,7 +280,10 @@ in that list together with the result of the check.
 | Integration times out during setup | Wrong ports, or app not running | Use `127.0.0.1`, `10001`, `10002` and `9999`, and check that the app is running. |
 | Integration was not added automatically | Shown in the notification and the log | Add it by hand with the values from the log, or use the link in the notification. |
 | A change snaps back | Register not on the list, value out of range, or changes too fast | The app log has a line starting with `write` that gives the reason. |
-| Entities are unavailable | App stopped, or heat pump unreachable | Check the app log. With Watchdog enabled the app restarts automatically. |
+| Entities are unavailable | App stopped, or heat pump unreachable | Check the status sensor and the app log. With Watchdog enabled the app restarts automatically. |
+| Status sensor shows `USB stick missing` | The heat pump started without the USB stick, or the file is wrong | Put the stick back and check for the key symbol in the menu. |
+| Status sensor shows `Heat pump unreachable` | Network cable, power of the heat pump, or network | Check the cable at both ends and the link light, and whether the heat pump is on. |
+| No status sensor | No MQTT broker | Install the Mosquitto broker app and the MQTT integration, then restart this app. |
 
 ### Reading the log
 
@@ -260,7 +313,8 @@ All changes and refusals are also recorded in `/data/nibegw-telnet.jsonl` and
 
 ## Privacy
 
-The app only connects to your heat pump and to Home Assistant on the same machine. While
+The app only connects to your heat pump, to Home Assistant on the same machine and, for the
+status sensor, to the MQTT broker that Home Assistant provides. While
 searching for the heat pump, it also connects to port 23 of the addresses in the searched
 networks, as described above. It sends nothing to the internet and does not use any cloud
 service or account.
@@ -278,3 +332,6 @@ service or account.
   gateway.
 - Access to the Home Assistant API is only used to check whether the NIBE Heat Pump
   integration exists, to add it through its normal setup, and to show notifications.
+- The status sensor uses MQTT discovery with retained messages. The broker publishes
+  `offline` as the app's last will, so the sensor becomes unavailable when the app stops or
+  crashes. The Supervisor provides the broker address and login (`mqtt:want`).

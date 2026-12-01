@@ -22,6 +22,8 @@ accessory.
 - **Safe writes:** values are validated and rate limited, every change is read back and
   logged, and safety settings can never be changed.
 - **Fast updates:** key values are pushed to Home Assistant every 30 seconds.
+- **Status sensor:** shows whether the connection works, or what is wrong, such as a missing USB
+  stick or an unreachable heat pump (with an MQTT broker).
 - **Fully local:** the app only talks to your heat pump and to Home Assistant.
 
 ## How it works

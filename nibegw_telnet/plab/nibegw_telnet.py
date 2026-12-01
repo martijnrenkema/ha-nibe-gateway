@@ -99,8 +99,24 @@ def slots(size: str) -> int:
 
 # ---------- service console ----------
 
+# Why the service console cannot be used, as ConsoleError.kind. The text is for the log and the status
+# sensor of the Home Assistant app.
+PROBLEMS = {
+    "unreachable": "no connection to the heat pump; check the network cable and the power of the heat pump",
+    "no_key": ("the heat pump accepts the connection but closes it without answering; usually the USB stick "
+               "with TELNET.KEY is missing from the heat pump"),
+    "no_reply": "the service console accepts the connection but does not answer in time",
+    "error": "unexpected answer from the service console",
+}
+
+
 class ConsoleError(Exception):
-    pass
+    """kind: see PROBLEMS. "no_key" is the behaviour of a console without the USB key: it accepts the
+    TCP connection and closes it without answering (FINDINGS #12 of the research)."""
+
+    def __init__(self, msg: str, kind: str = "error"):
+        super().__init__(msg)
+        self.kind = kind
 
 
 class Console:
@@ -115,6 +131,8 @@ class Console:
         self._lock = asyncio.Lock()
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._phase = "connect"   # where the last round trip got to: "connect" or "command"
+        self._fresh = True        # the last round trip used a new connection
 
     async def _connect(self) -> None:
         local = (self.source, 0) if self.source else None
@@ -132,8 +150,11 @@ class Console:
     async def _roundtrip(self, line: str) -> str:
         if self._reader is not None and self._reader.at_eof():
             await self.close()  # the pump closed the session (for example after inactivity)
-        if self._writer is None:
+        self._fresh = self._writer is None
+        if self._fresh:
+            self._phase = "connect"
             await self._connect()
+        self._phase = "command"
         self._writer.write(line.encode("ascii") + b"\r\n")
         await self._writer.drain()
         deadline = time.monotonic() + self.timeout
@@ -142,6 +163,15 @@ class Console:
             text = TELNET_IAC.sub(b"", raw).decode("ascii", "backslashreplace").strip()
             if text:
                 return text
+
+    def _failure_kind(self, exc: Exception) -> str:
+        if self._phase == "connect":
+            return "unreachable"
+        if self._fresh and isinstance(exc, (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError)):
+            return "no_key"  # a new connection, closed before any answer
+        if isinstance(exc, asyncio.TimeoutError):
+            return "no_reply"
+        return "error"
 
     async def command(self, line: str) -> str:
         """One command, one reply line. On a broken session, reconnect once and retry; that is safe
@@ -161,9 +191,10 @@ class Console:
                     self.stats["console_errors"] += 1
                     if self.trace:
                         self.trace(f"{line} -> {type(exc).__name__}: {exc} (attempt {attempt}/2)")
+                    kind = self._failure_kind(exc)  # the second attempt always uses a new connection
                     await self.close()
                     if attempt == 2:
-                        raise ConsoleError(f"{line.split()[0]}: {type(exc).__name__}: {exc}") from exc
+                        raise ConsoleError(f"{line.split()[0]}: {type(exc).__name__}: {exc}", kind) from exc
         raise AssertionError("unreachable")
 
     async def read(self, regs: list[int]) -> dict[int, int]:
@@ -207,18 +238,24 @@ class TelnetGateway:
         self.write_locks: dict[int, asyncio.Lock] = {}
         self.refused_logged: dict[str, float] = {}
         self.console_up: bool | None = None
+        self.console_kind: str | None = None
         self.tasks: set[asyncio.Task] = set()
         used = sum(slots(self.size(r)) for r in self.push_regs)
         if used > DATA_SLOTS:
             raise ValueError(f"push registers use {used} slots, at most {DATA_SLOTS} (32 bit counts twice)")
 
-    def console_state(self, up: bool, error: str = "") -> None:
-        """Only log transitions (lost/back), not every failed attempt."""
-        if up != self.console_up:
-            self.console_up = up
-            self.log({"event": "console_up" if up else "console_down", **({"error": error} if error else {})})
-            print(f"nibegw-telnet: {'console reachable' if up else f'console unreachable: {error}'}",
-                  file=sys.stderr, flush=True)
+    def console_state(self, up: bool, error: str = "", kind: str = "error") -> None:
+        """Only log transitions (lost, back, or a different cause), not every failed attempt."""
+        kind = None if up else kind
+        if (up, kind) != (self.console_up, self.console_kind):
+            self.console_up, self.console_kind = up, kind
+            if up:
+                self.log({"event": "console_up"})
+                print("nibegw-telnet: console reachable", file=sys.stderr, flush=True)
+            else:
+                self.log({"event": "console_down", "kind": kind, **({"error": error} if error else {})})
+                print(f"nibegw-telnet: console unreachable: {PROBLEMS.get(kind, kind)} ({error})",
+                      file=sys.stderr, flush=True)
 
     def size(self, reg: int) -> str:
         coil = self.coils.get(reg)
@@ -254,7 +291,7 @@ class TelnetGateway:
             except ConsoleError as exc:
                 # No answer: the client gets a timeout, just like with a silent bus.
                 self.stats["read_errors"] += 1
-                self.console_state(False, str(exc))
+                self.console_state(False, str(exc), exc.kind)
                 return
         send(pump_frame(READ_RESP, struct.pack("<H", reg) + encode_value(raw)), addr)
         self.stats["reads"] += 1
@@ -266,6 +303,7 @@ class TelnetGateway:
             ok, rec["result"] = await self._try_write(reg, value_bytes, rec)
         except ConsoleError as exc:
             rec["result"] = f"console error: {exc}"
+            self.console_state(False, str(exc), exc.kind)
         finally:
             send(pump_frame(WRITE_RESP, bytes([1 if ok else 0])), addr)
             rec["ok"] = ok
@@ -356,7 +394,7 @@ class TelnetGateway:
                 self.console_state(True)
             except ConsoleError as exc:
                 self.stats["push_errors"] += 1
-                self.console_state(False, str(exc))
+                self.console_state(False, str(exc), exc.kind)
             await asyncio.sleep(self.push_interval)
 
 
@@ -387,8 +425,8 @@ async def serve(gw: TelnetGateway, udp_bind: str, read_port: int, write_port: in
         print(f"nibegw-telnet: console {gw.console.host}:{gw.console.port} responds, RV = {version}",
               file=sys.stderr, flush=True)
     except ConsoleError as exc:
-        print(f"nibegw-telnet: console not reachable yet ({exc}); retrying on the first request",
-              file=sys.stderr, flush=True)
+        gw.console_state(False, str(exc), exc.kind)
+        print("nibegw-telnet: retrying on the next request", file=sys.stderr, flush=True)
     background = []
     if gw.push_target and gw.push_regs:
         background.append(asyncio.ensure_future(gw.push_loop(rt.sendto)))

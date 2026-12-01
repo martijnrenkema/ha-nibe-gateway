@@ -291,6 +291,74 @@ async def interval_scenario(coils) -> None:
     server.close()
 
 
+async def failure_scenario(coils) -> None:
+    """Why the console cannot be used: no connection, closed without an answer (no USB key), silent."""
+    import socket
+
+    async def kind_of(port: int) -> str | None:
+        console = gwt.Console("127.0.0.1", port, timeout=0.5, connect_timeout=0.5)
+        try:
+            await console.command("RV")
+            return None
+        except gwt.ConsoleError as exc:
+            return exc.kind
+        finally:
+            await console.close()
+
+    async def no_key(reader, writer):  # like a NIBE without TELNET.KEY: accept, then close
+        writer.close()
+
+    async def silent(reader, writer):
+        await asyncio.sleep(5)
+        writer.close()
+
+    with socket.socket() as s:  # a port where nothing listens: connection refused
+        s.bind(("127.0.0.1", 0))
+        closed_port = s.getsockname()[1]
+    check("nothing listening: kind unreachable", await kind_of(closed_port) == "unreachable")
+    srv = await asyncio.start_server(no_key, "127.0.0.1", 0)
+    check("accepted and closed without an answer: kind no_key",
+          await kind_of(srv.sockets[0].getsockname()[1]) == "no_key")
+    srv.close()
+    srv = await asyncio.start_server(silent, "127.0.0.1", 0)
+    check("accepted, no answer: kind no_reply", await kind_of(srv.sockets[0].getsockname()[1]) == "no_reply")
+    srv.close()
+
+    # An established session that the pump closes (inactivity) is not a missing key: reconnect and go on.
+    fake = FakeConsole(REGS, drop_after=1)
+    srv = await asyncio.start_server(fake.handle, "127.0.0.1", 0)
+    console = gwt.Console("127.0.0.1", srv.sockets[0].getsockname()[1], timeout=1)
+    try:
+        ok = [await console.command("RV") for _ in range(3)]
+        check("session closed after each command: reconnects without an error", len(ok) == 3, ok)
+    except gwt.ConsoleError as exc:
+        check("session closed after each command: reconnects without an error", False, exc)
+    await console.close()
+    srv.close()
+
+    # The gateway logs transitions only: lost, a different cause, back.
+    events = []
+    console = gwt.Console("127.0.0.1", closed_port, timeout=0.5, connect_timeout=0.5)
+    gw = gwt.TelnetGateway(console, coils, log=events.append)
+    sent = []
+    for _ in range(2):
+        await gw._read(40004, ("127.0.0.1", 1), lambda d, a: sent.append(d))
+    srv = await asyncio.start_server(no_key, "127.0.0.1", 0)
+    console.port = srv.sockets[0].getsockname()[1]
+    await gw._read(40004, ("127.0.0.1", 1), lambda d, a: sent.append(d))
+    srv.close()
+    fake = FakeConsole(REGS)
+    srv = await asyncio.start_server(fake.handle, "127.0.0.1", 0)
+    console.port = srv.sockets[0].getsockname()[1]
+    await gw._read(40004, ("127.0.0.1", 1), lambda d, a: sent.append(d))
+    await console.close()
+    srv.close()
+    seq = [(e["event"], e.get("kind")) for e in events]
+    check("transitions: unreachable (once), no_key, up",
+          seq == [("console_down", "unreachable"), ("console_down", "no_key"), ("console_up", None)], seq)
+    check("no answer to Home Assistant while the console is down, one when it is back", len(sent) == 1, len(sent))
+
+
 def unit_checks(coils) -> None:
     # Allowlist loader: safety settings and read-only registers are dropped.
     import tempfile
@@ -316,6 +384,7 @@ def main():
     asyncio.run(asyncio.wait_for(scenario(coils), 60))
     asyncio.run(asyncio.wait_for(holiday_scenario(coils), 30))
     asyncio.run(asyncio.wait_for(interval_scenario(coils), 30))
+    asyncio.run(asyncio.wait_for(failure_scenario(coils), 30))
     print("E2E", "PASSED" if not failures else f"FAILED ({len(failures)}: {', '.join(failures)})")
     sys.exit(1 if failures else 0)
 

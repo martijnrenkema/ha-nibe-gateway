@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0 – 1 December 2026
+
+- **Status sensor:** with an MQTT broker (Mosquitto broker app), the app adds the device Heat
+  Pump Gateway for NIBE with the sensor `sensor.nibe_gateway_status`. It shows `Running`, or
+  the problem: `Heat pump unreachable` (network cable, power or network), `USB stick missing`
+  (the console closes the connection without answering), `Console not responding`, and more.
+  The attribute `problem` explains it in a sentence. When the app stops or crashes, the sensor
+  becomes unavailable. See **Status sensor** in the documentation for an example automation.
+- The log now names the likely cause when the console connection is lost, and logs a change of
+  cause (for example from unreachable to USB stick missing).
+
 ## 1.3.2 – 1 December 2026
 
 - **Thermostat steps no longer jump back:** clicking the setpoint up or down step by step sent a

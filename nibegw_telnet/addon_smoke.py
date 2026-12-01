@@ -114,10 +114,12 @@ def config_check() -> None:
 
 class FakeHA:
     """Just enough of the Home Assistant API for the automatic setup. The final step runs the same
-    connectivity check as the real nibe_heatpump config flow against the gateway."""
+    connectivity check as the real nibe_heatpump config flow against the gateway. Also serves the
+    Supervisor's MQTT service when `mqtt` is set."""
 
-    def __init__(self, entries=()):
+    def __init__(self, entries=(), mqtt: dict | None = None):
         self.entries = list(entries)
+        self.mqtt = mqtt
         self.calls: list[tuple[str, str]] = []
         self.submitted: dict | None = None
         self.check_error: str | None = None
@@ -148,6 +150,12 @@ class FakeHA:
                     return self.reply(fake.entries)
                 if self.path == "/config/config_entries/flow":  # like the real API: no GET here
                     return self.reply({"message": "405: Method Not Allowed"}, 405)
+                if self.path == "/services/mqtt":
+                    if fake.mqtt is None:  # like the Supervisor without a broker
+                        return self.reply({"result": "error", "message": "No mqtt service available"}, 400)
+                    return self.reply({"result": "ok", "data": fake.mqtt})
+                if self.path == "/addons/self/info":
+                    return self.reply({"result": "ok", "data": {"version": "9.9.9"}})
                 self.reply({}, 404)
 
             def do_DELETE(self):
@@ -285,10 +293,178 @@ def discovery_check() -> None:
     check("search log has no Dutch words", not any(w in log for w in ("gevonden", "zoeken", "warmtepomp")), log[-300:])
 
 
+class FakeBroker:
+    """Just enough MQTT 3.1.1 to record what the app publishes, including its last will."""
+
+    def __init__(self):
+        self.retained: dict[str, str] = {}
+        self.history: list[tuple[str, str]] = []
+        self.logins: list[tuple[str, str]] = []
+
+    def publish(self, topic: str, payload: str, retain: bool) -> None:
+        self.history.append((topic, payload))
+        if retain:
+            self.retained[topic] = payload
+
+    async def handle(self, reader, writer):
+        will, clean = None, False
+        try:
+            while True:
+                header = (await reader.readexactly(1))[0]
+                n, mult = 0, 1
+                while True:
+                    b = (await reader.readexactly(1))[0]
+                    n += (b & 0x7F) * mult
+                    mult *= 128
+                    if not b & 0x80:
+                        break
+                body = await reader.readexactly(n)
+                kind = header >> 4
+                if kind == 1:  # CONNECT
+                    i = 2 + int.from_bytes(body[:2], "big")
+                    flags = body[i + 1]
+                    i += 4
+
+                    def field():
+                        nonlocal i
+                        ln = int.from_bytes(body[i:i + 2], "big")
+                        i += 2 + ln
+                        return body[i - ln:i]
+
+                    field()  # client id
+                    if flags & 0x04:
+                        will = (field().decode(), field().decode(), bool(flags & 0x20))
+                    user = field().decode() if flags & 0x80 else ""
+                    password = field().decode() if flags & 0x40 else ""
+                    self.logins.append((user, password))
+                    writer.write(b"\x20\x02\x00\x00")
+                elif kind == 3:  # PUBLISH
+                    ln = int.from_bytes(body[:2], "big")
+                    i = 2 + ln
+                    qos = (header >> 1) & 3
+                    if qos:
+                        writer.write(bytes([0x40 if qos == 1 else 0x50, 2]) + body[i:i + 2])
+                        i += 2
+                    self.publish(body[2:2 + ln].decode(), body[i:].decode(), bool(header & 1))
+                elif kind == 8:  # SUBSCRIBE
+                    writer.write(bytes([0x90, 3]) + body[:2] + b"\x00")
+                elif kind == 12:  # PINGREQ
+                    writer.write(b"\xd0\x00")
+                elif kind == 14:  # DISCONNECT: no last will
+                    clean = True
+                    break
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        if will and not clean:
+            self.publish(*will)
+        writer.close()
+
+    def state(self) -> dict:
+        return json.loads(self.retained.get("nibegw_telnet/status", "{}"))
+
+
+async def status_check() -> None:
+    """Status sensor through MQTT: Running, heat pump unreachable, USB stick missing, back, offline."""
+    from asyncio import sleep
+
+    broker = FakeBroker()
+    bserver = await asyncio.start_server(broker.handle, "127.0.0.1", 0)
+    ha = FakeHA(entries=[{"title": "F1255 at 127.0.0.1"}],
+                mqtt={"host": "127.0.0.1", "port": bserver.sockets[0].getsockname()[1], "ssl": False,
+                      "protocol": "3.1.1", "username": "addons", "password": "secret"})
+    fake = FakeConsole(REGS)
+    cserver = await asyncio.start_server(fake.handle, "127.0.0.1", 0)
+    cport = cserver.sockets[0].getsockname()[1]
+    data = Path(tempfile.mkdtemp())
+    (data / "options.json").write_text(json.dumps({
+        "pump_host": "127.0.0.1", "pump_port": cport, "model": "F1255",
+        "gateway_read_port": 10021, "gateway_write_port": 10022, "ha_listening_port": 19897,
+        "write_allow": [47398], "push_registers": [40004], "push_interval": 1, "min_write_interval": 1,
+        "max_writes_per_hour": 30, "auto_setup_integration": False, "debug": False}))
+    env = {**os.environ, "NIBEGW_DATA": str(data), "NIBEGW_HA_API": ha.url, "NIBEGW_SUPERVISOR": ha.url,
+           "SUPERVISOR_TOKEN": "test-token"}
+    proc = subprocess.Popen([sys.executable, str(APP / "run.py")], env=env, stderr=subprocess.PIPE, text=True)
+    lines: list[str] = []
+    threading.Thread(target=lambda: lines.extend(proc.stderr), daemon=True).start()
+
+    async def until(pred, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not pred():
+            await sleep(0.1)
+        return pred()
+
+    async def no_key(reader, writer):
+        writer.close()
+
+    try:
+        ok = await until(lambda: broker.state().get("state") == "Running")
+        check("status: Running once the console answers", ok, (broker.retained, "".join(lines)[-500:]))
+        cfg = json.loads(broker.retained.get("homeassistant/sensor/nibegw_telnet/status/config", "{}"))
+        check("status: discovery config (enum sensor with all states, version from the Supervisor)",
+              cfg.get("device_class") == "enum" and "USB stick missing" in cfg.get("options", [])
+              and cfg.get("unique_id") == "nibegw_telnet_status" and cfg["device"]["sw_version"] == "9.9.9", cfg)
+        check("status: availability online", broker.retained.get("nibegw_telnet/availability") == "online")
+        check("status: login from the Supervisor's MQTT service", broker.logins[-1:] == [("addons", "secret")],
+              broker.logins)
+        check("status: heat pump address in the attributes", broker.state().get("heat_pump") == f"127.0.0.1:{cport}",
+              broker.state())
+
+        cserver.close()  # cable out: nothing answers at the address any more
+        cserver.close_clients()  # also the gateway's open session
+        await cserver.wait_closed()
+        ok = await until(lambda: broker.state().get("state") == "Heat pump unreachable")
+        check("status: Heat pump unreachable when nothing answers", ok, broker.state())
+        check("status: problem explains cable and power", "network cable" in (broker.state().get("problem") or ""),
+              broker.state())
+
+        cserver = await asyncio.start_server(no_key, "127.0.0.1", cport)  # heat pump back, without the key
+        ok = await until(lambda: broker.state().get("state") == "USB stick missing")
+        check("status: USB stick missing when the console closes without answering", ok, broker.state())
+        check("status: problem names TELNET.KEY", "TELNET.KEY" in (broker.state().get("problem") or ""),
+              broker.state())
+        cserver.close()
+        cserver.close_clients()
+        await cserver.wait_closed()
+
+        cserver = await asyncio.start_server(fake.handle, "127.0.0.1", cport)  # key back
+        ok = await until(lambda: broker.state().get("state") == "Running")
+        check("status: Running again, problem cleared", ok and broker.state().get("problem") is None, broker.state())
+        states = [json.loads(p)["state"] for t, p in broker.history if t == "nibegw_telnet/status"]
+        check("status: only transitions are published",
+              states == ["Starting", "Running", "Heat pump unreachable", "USB stick missing", "Running"], states)
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            await asyncio.to_thread(proc.wait, 10)  # the broker keeps running meanwhile
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        cserver.close()
+    await until(lambda: broker.retained.get("nibegw_telnet/availability") == "offline", 5)
+    check("status: offline after a clean stop", broker.retained.get("nibegw_telnet/availability") == "offline",
+          broker.retained)
+    check("status: clean stop (code 0)", proc.returncode == 0, "".join(lines)[-400:])
+    log = "".join(lines)
+    check("status: log names the cause", "console unreachable: the heat pump accepts the connection but closes it"
+          in log and "console unreachable: no connection to the heat pump" in log, log[-800:])
+
+    # Crash: the broker publishes the last will, so Home Assistant shows the sensor as unavailable.
+    broker.retained.clear()
+    proc = subprocess.Popen([sys.executable, str(APP / "run.py")], env=env, stderr=subprocess.DEVNULL)
+    await until(lambda: broker.retained.get("nibegw_telnet/availability") == "online")
+    proc.kill()
+    proc.wait()
+    ok = await until(lambda: broker.retained.get("nibegw_telnet/availability") == "offline", 5)
+    check("status: offline (last will) after a crash", ok, broker.retained)
+    bserver.close()
+    ha.server.shutdown()
+
+
 def main() -> None:
     config_check()
     asyncio.run(asyncio.wait_for(scenario(), 60))
     discovery_check()
+    asyncio.run(asyncio.wait_for(status_check(), 90))
     print("APP", "PASSED" if not failures else f"FAILED ({len(failures)}: {', '.join(failures)})")
     sys.exit(1 if failures else 0)
 
